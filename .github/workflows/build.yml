@@ -12,7 +12,7 @@ on:
         required: true
         default: "21"
       publish_release:
-        description: "Attach DEX to a GitHub Release tag (true/false)"
+        description: "Attach DEX to GitHub Release tag dex-latest (true/false)"
         required: true
         default: "true"
 
@@ -36,81 +36,318 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Ensure sources and repair script exist
-        shell: bash
+      - name: Write EntryPoint Java source
+        run: |
+          python3 - <<'PY'
+          import pathlib
+
+          out_path = pathlib.Path("dex_src/com/rebase/hook/EntryPoint.java")
+          out_path.parent.mkdir(parents=True, exist_ok=True)
+
+          java_code = """package com.rebase.hook;
+
+          import android.app.Activity;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.util.DisplayMetrics;
+          import android.util.Log;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.SeekBar;
+          import android.widget.TextView;
+
+          public final class EntryPoint {
+              private static final String TAG = "REBASE_STRETCH_UI";
+              private static final Handler UI = new Handler(Looper.getMainLooper());
+
+              private static final float MIN_STRETCH = 1.0f;
+              private static final float MAX_STRETCH = 2.0f;
+              private static final int SEEK_MAX = 100;
+
+              public static volatile float stretchFactor = 1.0f;
+              private static volatile boolean started = false;
+
+              private static WindowManager windowManager;
+              private static FrameLayout panelContainer;
+              private static WindowManager.LayoutParams panelParams;
+              private static LinearLayout panelCard;
+              private static TextView valueLabel;
+              private static SeekBar seekBar;
+              private static Button toggleButton;
+              private static boolean panelVisible = true;
+
+              private EntryPoint() {
+              }
+
+              public static void onActivityCreate(final Activity activity) {
+                  if (activity == null || started) {
+                      return;
+                  }
+                  started = true;
+                  UI.post(new Runnable() {
+                      @Override
+                      public void run() {
+                          if (!activity.isFinishing() && !activity.isDestroyed()) {
+                              attach(activity);
+                          }
+                      }
+                  });
+              }
+
+              private static void attach(final Activity activity) {
+                  try {
+                      windowManager = (WindowManager) activity.getSystemService(Activity.WINDOW_SERVICE);
+                      if (windowManager == null) {
+                          Log.e(TAG, "WindowManager is null");
+                          return;
+                      }
+
+                      DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+                      int baseWidth = Math.max(dp(activity, 210), Math.min((int) (dm.widthPixels * 0.42f), dp(activity, 320)));
+
+                      panelContainer = new FrameLayout(activity);
+                      panelCard = new LinearLayout(activity);
+                      panelCard.setOrientation(LinearLayout.VERTICAL);
+                      panelCard.setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10));
+
+                      GradientDrawable bg = new GradientDrawable();
+                      bg.setColor(Color.parseColor("#D9141820"));
+                      bg.setCornerRadius(dp(activity, 10));
+                      bg.setStroke(dp(activity, 1), Color.parseColor("#44FFFFFF"));
+                      panelCard.setBackground(bg);
+
+                      final LinearLayout headerRow = new LinearLayout(activity);
+                      headerRow.setOrientation(LinearLayout.HORIZONTAL);
+                      headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+                      TextView titleLabel = new TextView(activity);
+                      titleLabel.setText("Растяг по X");
+                      titleLabel.setTextColor(Color.WHITE);
+                      titleLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+
+                      valueLabel = new TextView(activity);
+                      valueLabel.setText(String.format("%.2fx", stretchFactor));
+                      valueLabel.setTextColor(Color.parseColor("#6EE7B7"));
+                      valueLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+                      valueLabel.setPadding(dp(activity, 8), 0, dp(activity, 8), 0);
+
+                      toggleButton = new Button(activity);
+                      toggleButton.setText("Скрыть");
+                      toggleButton.setTextColor(Color.WHITE);
+                      toggleButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+                      toggleButton.setBackgroundColor(Color.parseColor("#2B3340"));
+                      toggleButton.setMinimumWidth(0);
+                      toggleButton.setMinimumHeight(0);
+                      toggleButton.setPadding(dp(activity, 8), dp(activity, 4), dp(activity, 8), dp(activity, 4));
+                      toggleButton.setOnClickListener(new View.OnClickListener() {
+                          @Override
+                          public void onClick(View v) {
+                              panelVisible = !panelVisible;
+                              for (int i = 0; i < panelCard.getChildCount(); i++) {
+                                  View child = panelCard.getChildAt(i);
+                                  if (child != headerRow) {
+                                      child.setVisibility(panelVisible ? View.VISIBLE : View.GONE);
+                                  }
+                              }
+                              toggleButton.setText(panelVisible ? "Скрыть" : "Меню");
+                          }
+                      });
+
+                      LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                      headerRow.addView(titleLabel, titleLp);
+                      headerRow.addView(valueLabel);
+                      headerRow.addView(toggleButton);
+
+                      seekBar = new SeekBar(activity);
+                      seekBar.setMax(SEEK_MAX);
+                      seekBar.setProgress(0);
+                      LinearLayout.LayoutParams seekLp = new LinearLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT,
+                              ViewGroup.LayoutParams.WRAP_CONTENT
+                      );
+                      seekLp.topMargin = dp(activity, 8);
+                      seekBar.setLayoutParams(seekLp);
+
+                      seekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                          @Override
+                          public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                              float factor = MIN_STRETCH + ((float) progress / SEEK_MAX) * (MAX_STRETCH - MIN_STRETCH);
+                              stretchFactor = factor;
+                              valueLabel.setText(String.format("%.2fx", factor));
+                              applyStretchToScreen(activity, factor);
+                              applyMenuScale(activity, factor);
+                          }
+
+                          @Override
+                          public void onStartTrackingTouch(SeekBar bar) {
+                          }
+
+                          @Override
+                          public void onStopTrackingTouch(SeekBar bar) {
+                          }
+                      });
+
+                      panelCard.addView(headerRow);
+                      panelCard.addView(seekBar);
+
+                      FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                              baseWidth,
+                              ViewGroup.LayoutParams.WRAP_CONTENT
+                      );
+                      panelCard.setLayoutParams(cardLp);
+                      panelContainer.addView(panelCard);
+
+                      int overlayType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                              ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                              : WindowManager.LayoutParams.TYPE_PHONE;
+
+                      panelParams = new WindowManager.LayoutParams(
+                              WindowManager.LayoutParams.WRAP_CONTENT,
+                              WindowManager.LayoutParams.WRAP_CONTENT,
+                              overlayType,
+                              WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                              PixelFormat.TRANSLUCENT
+                      );
+                      panelParams.gravity = Gravity.TOP | Gravity.START;
+                      panelParams.x = dp(activity, 16);
+                      panelParams.y = dp(activity, 24);
+
+                      enableDrag(panelCard);
+                      windowManager.addView(panelContainer, panelParams);
+                      applyStretchToScreen(activity, stretchFactor);
+                      applyMenuScale(activity, stretchFactor);
+                      Log.i(TAG, "Stretch menu attached");
+                  } catch (Throwable t) {
+                      Log.e(TAG, "Failed to attach stretch menu", t);
+                  }
+              }
+
+              private static void applyStretchToScreen(Activity activity, float factor) {
+                  View content = activity.findViewById(android.R.id.content);
+                  if (content == null) {
+                      return;
+                  }
+                  content.setPivotX(0f);
+                  content.setPivotY(0f);
+                  content.setScaleX(factor);
+                  content.setTranslationX(0f);
+                  content.requestLayout();
+              }
+
+              private static void applyMenuScale(Activity activity, float factor) {
+                  if (panelCard == null) {
+                      return;
+                  }
+                  float safeFactor = Math.max(0.5f, factor);
+                  float uiScale = 1.0f + (safeFactor - 1.0f) * 0.35f;
+                  panelCard.setPivotX(0f);
+                  panelCard.setPivotY(0f);
+                  panelCard.setScaleX(uiScale / safeFactor);
+                  panelCard.setScaleY(uiScale);
+                  panelCard.requestLayout();
+                  if (windowManager != null && panelParams != null && panelContainer.isAttachedToWindow()) {
+                      panelParams.x = Math.max(dp(activity, 8), panelParams.x);
+                      panelParams.y = Math.max(dp(activity, 8), panelParams.y);
+                      windowManager.updateViewLayout(panelContainer, panelParams);
+                  }
+              }
+
+              private static void enableDrag(View target) {
+                  target.setOnTouchListener(new View.OnTouchListener() {
+                      private int startX;
+                      private int startY;
+                      private float downRawX;
+                      private float downRawY;
+                      private boolean dragging;
+
+                      @Override
+                      public boolean onTouch(View v, MotionEvent event) {
+                          if (panelParams == null || windowManager == null) {
+                              return false;
+                          }
+                          switch (event.getActionMasked()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  startX = panelParams.x;
+                                  startY = panelParams.y;
+                                  downRawX = event.getRawX();
+                                  downRawY = event.getRawY();
+                                  dragging = false;
+                                  return false;
+                              case MotionEvent.ACTION_MOVE:
+                                  float dx = event.getRawX() - downRawX;
+                                  float dy = event.getRawY() - downRawY;
+                                  if (Math.abs(dx) > 6f || Math.abs(dy) > 6f) {
+                                      dragging = true;
+                                  }
+                                  if (dragging) {
+                                      panelParams.x = Math.round(startX + dx);
+                                      panelParams.y = Math.round(startY + dy);
+                                      if (panelContainer != null && panelContainer.isAttachedToWindow()) {
+                                          windowManager.updateViewLayout(panelContainer, panelParams);
+                                      }
+                                      return true;
+                                  }
+                                  return false;
+                              case MotionEvent.ACTION_UP:
+                              case MotionEvent.ACTION_CANCEL:
+                                  boolean wasDragging = dragging;
+                                  dragging = false;
+                                  return wasDragging;
+                              default:
+                                  return false;
+                          }
+                      }
+                  });
+              }
+
+              private static int dp(Activity activity, int value) {
+                  return Math.round(TypedValue.applyDimension(
+                          TypedValue.COMPLEX_UNIT_DIP,
+                          value,
+                          activity.getResources().getDisplayMetrics()
+                  ));
+              }
+          }
+          """
+
+          out_path.write_text(textwrap.dedent(java_code).lstrip(), encoding="utf-8")
+          PY
+
+      - name: Compile Java to DEX
         run: |
           set -euo pipefail
-          mkdir -p dex_src/com/rebase/hook scripts build/out
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          ANDROID_JAR=$(find "$SDK_ROOT/platforms" -name "android.jar" | sort -V | tail -n 1)
+          D8_BIN=$(find "$SDK_ROOT/build-tools" -name "d8" -type f | sort -V | tail -n 1)
+          test -n "$ANDROID_JAR"
+          test -n "$D8_BIN"
+          chmod +x "$D8_BIN" 2>/dev/null || true
 
-          if [ -z "$(find dex_src -name '*.java' 2>/dev/null)" ]; then
-            cat <<'EOF' > dex_src/com/rebase/hook/EntryPoint.java
-package com.rebase.hook;
+          rm -rf build/classes build/dex_out build/out
+          mkdir -p build/classes build/dex_out build/out
 
-import android.app.Activity;
-import android.os.Handler;
-import android.os.Looper;
-import android.util.Log;
-import android.widget.Toast;
+          javac -encoding UTF-8 -source 1.8 -target 1.8 \
+            -cp "$ANDROID_JAR" \
+            -d build/classes \
+            $(find dex_src -name "*.java" | sort)
 
-public final class EntryPoint {
-    private static final String TAG = "REBASE_DEX";
-    private static final Handler UI = new Handler(Looper.getMainLooper());
-    private static volatile boolean started = false;
+          "$D8_BIN" --min-api "${{ inputs.min_api }}" \
+            --output build/dex_out \
+            $(find build/classes -name "*.class" | sort)
 
-    private EntryPoint() {
-    }
-
-    public static void onActivityCreate(final Activity activity) {
-        if (activity == null || started) {
-            return;
-        }
-        started = true;
-        Log.i(TAG, "EntryPoint attached: " + activity.getClass().getName());
-        UI.post(new Runnable() {
-            @Override
-            public void run() {
-                if (!activity.isFinishing() && !activity.isDestroyed()) {
-                    Toast.makeText(activity, "DEX loaded", Toast.LENGTH_SHORT).show();
-                }
-            }
-        });
-    }
-}
-EOF
-          fi
-
-          if [ ! -f scripts/repair_dex_build.sh ]; then
-            cat <<'EOF' > scripts/repair_dex_build.sh
-#!/usr/bin/env bash
-set -u
-DEX_NAME="${1:-classes2.dex}"
-MIN_API="${2:-21}"
-
-ANDROID_JAR=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/platforms" -name "android.jar" 2>/dev/null | sort -V | tail -n 1)
-D8_BIN=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name "d8" -type f 2>/dev/null | sort -V | tail -n 1)
-
-test -n "$ANDROID_JAR" || { echo "android.jar not found"; exit 1; }
-test -n "$D8_BIN" || { echo "d8 not found"; exit 1; }
-chmod +x "$D8_BIN" 2>/dev/null || true
-
-rm -rf build/classes build/dex_out
-mkdir -p build/classes build/dex_out
-
-javac -encoding UTF-8 -source 1.8 -target 1.8 -cp "$ANDROID_JAR" -d build/classes $(find dex_src -name "*.java" | sort)
-"$D8_BIN" --min-api "$MIN_API" --output build/dex_out $(find build/classes -name "*.class" | sort)
-mv -f build/dex_out/classes.dex "build/dex_out/${DEX_NAME}"
-test -s "build/dex_out/${DEX_NAME}"
-EOF
-          fi
-          chmod +x scripts/repair_dex_build.sh
-
-      - name: Compile DEX
-        id: compile
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./scripts/repair_dex_build.sh "${{ inputs.dex_name }}" "${{ inputs.min_api }}"
-          cp -f "build/dex_out/${{ inputs.dex_name }}" "build/out/${{ inputs.dex_name }}"
+          mv -f build/dex_out/classes.dex "build/out/${{ inputs.dex_name }}"
+          test -s "build/out/${{ inputs.dex_name }}"
           ls -la build/out/
 
       - name: Upload DEX artifact
