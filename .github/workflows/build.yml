@@ -11,16 +11,20 @@ on:
         description: "Android minSdkVersion"
         required: true
         default: "21"
+      publish_release:
+        description: "Attach DEX to a GitHub Release tag (true/false)"
+        required: true
+        default: "true"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup JDK 17
@@ -32,14 +36,97 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Compile Java to DEX with auto-recovery
+      - name: Ensure sources and repair script exist
+        shell: bash
         run: |
+          set -euo pipefail
+          mkdir -p dex_src/com/rebase/hook scripts build/out
+
+          if [ -z "$(find dex_src -name '*.java' 2>/dev/null)" ]; then
+            cat <<'EOF' > dex_src/com/rebase/hook/EntryPoint.java
+package com.rebase.hook;
+
+import android.app.Activity;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.widget.Toast;
+
+public final class EntryPoint {
+    private static final String TAG = "REBASE_DEX";
+    private static final Handler UI = new Handler(Looper.getMainLooper());
+    private static volatile boolean started = false;
+
+    private EntryPoint() {
+    }
+
+    public static void onActivityCreate(final Activity activity) {
+        if (activity == null || started) {
+            return;
+        }
+        started = true;
+        Log.i(TAG, "EntryPoint attached: " + activity.getClass().getName());
+        UI.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!activity.isFinishing() && !activity.isDestroyed()) {
+                    Toast.makeText(activity, "DEX loaded", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+    }
+}
+EOF
+          fi
+
+          if [ ! -f scripts/repair_dex_build.sh ]; then
+            cat <<'EOF' > scripts/repair_dex_build.sh
+#!/usr/bin/env bash
+set -u
+DEX_NAME="${1:-classes2.dex}"
+MIN_API="${2:-21}"
+
+ANDROID_JAR=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/platforms" -name "android.jar" 2>/dev/null | sort -V | tail -n 1)
+D8_BIN=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name "d8" -type f 2>/dev/null | sort -V | tail -n 1)
+
+test -n "$ANDROID_JAR" || { echo "android.jar not found"; exit 1; }
+test -n "$D8_BIN" || { echo "d8 not found"; exit 1; }
+chmod +x "$D8_BIN" 2>/dev/null || true
+
+rm -rf build/classes build/dex_out
+mkdir -p build/classes build/dex_out
+
+javac -encoding UTF-8 -source 1.8 -target 1.8 -cp "$ANDROID_JAR" -d build/classes $(find dex_src -name "*.java" | sort)
+"$D8_BIN" --min-api "$MIN_API" --output build/dex_out $(find build/classes -name "*.class" | sort)
+mv -f build/dex_out/classes.dex "build/dex_out/${DEX_NAME}"
+test -s "build/dex_out/${DEX_NAME}"
+EOF
+          fi
           chmod +x scripts/repair_dex_build.sh
+
+      - name: Compile DEX
+        id: compile
+        shell: bash
+        run: |
+          set -euo pipefail
           ./scripts/repair_dex_build.sh "${{ inputs.dex_name }}" "${{ inputs.min_api }}"
+          cp -f "build/dex_out/${{ inputs.dex_name }}" "build/out/${{ inputs.dex_name }}"
+          ls -la build/out/
 
       - name: Upload DEX artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dex-output
-          path: build/dex_out/*.dex
+          name: dex-build
+          path: build/out/*.dex
+          if-no-files-found: error
+
+      - name: Publish DEX to GitHub Release
+        if: ${{ inputs.publish_release == 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: dex-latest
+          name: Latest DEX Build
+          body: "Automated DEX build (${{ inputs.dex_name }})"
+          files: build/out/*.dex
+          make_latest: true
           
