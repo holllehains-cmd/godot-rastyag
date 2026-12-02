@@ -40,103 +40,58 @@ find_d8() {
   return 1
 }
 
-run_compile_attempt() {
-  local api_level="$1"
-  local android_jar="$2"
-  local d8_bin="$3"
+repair_java_file() {
+  local src_file="$1"
+  local dst_file="$2"
 
-  rm -rf build/classes build/dex_out
-  mkdir -p build/classes build/dex_out
+  mkdir -p "$(dirname "$dst_file")"
 
-  if [ ! -d "dex_src" ]; then
-    log "ERROR: directory dex_src does not exist"
-    return 2
+  # Нормализуем переносы строк (CRLF -> LF), снимаем UTF-8 BOM и чистим невалидные UTF-8 байты
+  if command -v iconv >/dev/null 2>&1; then
+    LC_ALL=C sed 's/\r$//; 1s/^\xEF\xBB\xBF//' "$src_file" \
+      | iconv -f UTF-8 -t UTF-8//IGNORE > "${dst_file}.tmp"
+  else
+    LC_ALL=C sed 's/\r$//; 1s/^\xEF\xBB\xBF//' "$src_file" > "${dst_file}.tmp"
   fi
 
-  mapfile -t java_files < <(find dex_src -name "*.java" 2>/dev/null | sort)
-  if [ "${#java_files[@]}" -eq 0 ]; then
-    log "ERROR: no .java files found in dex_src"
-    return 2
-  fi
+  python3 - "$src_file" "${dst_file}.tmp" "$dst_file" <<'PY'
+import re
+import sys
 
-  log "Compiling ${#java_files[@]} Java source(s) with target 1.8..."
-  if ! javac -source 1.8 -target 1.8 -cp "$android_jar" -d build/classes "${java_files[@]}"; then
-    log "WARN: javac failed on attempt with min-api=${api_level}"
-    return 3
-  fi
+orig_path, tmp_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
 
-  mapfile -t class_files < <(find build/classes -name "*.class" 2>/dev/null | sort)
-  if [ "${#class_files[@]}" -eq 0 ]; then
-    log "ERROR: no .class files produced by javac"
-    return 3
-  fi
+with open(tmp_path, "r", encoding="utf-8", errors="replace") as f:
+    text = f.read()
 
-  log "Running d8 with --min-api ${api_level}..."
-  if ! "$d8_bin" --min-api "$api_level" --output build/dex_out "${class_files[@]}"; then
-    log "WARN: d8 failed with --min-api ${api_level}"
-    return 4
-  fi
+# Убираем символ замены U+FFFD, если он появился от битых байтов в исходнике
+text = text.replace("\ufffd", "")
 
-  if [ ! -f "build/dex_out/classes.dex" ]; then
-    log "ERROR: d8 did not produce build/dex_out/classes.dex"
-    return 4
-  fi
-
-  mv -f "build/dex_out/classes.dex" "build/dex_out/${DEX_NAME}"
-  if [ ! -s "build/dex_out/${DEX_NAME}" ]; then
-    log "ERROR: resulting DEX build/dex_out/${DEX_NAME} is empty"
-    return 5
-  fi
-
-  log "SUCCESS: built build/dex_out/${DEX_NAME} ($(wc -c < "build/dex_out/${DEX_NAME}") bytes, min-api=${api_level})"
-  return 0
+common_imports = {
+    "Activity": "android.app.Activity",
+    "Bundle": "android.os.Bundle",
+    "Build": "android.os.Build",
+    "Handler": "android.os.Handler",
+    "Looper": "android.os.Looper",
+    "Color": "android.graphics.Color",
+    "PixelFormat": "android.graphics.PixelFormat",
+    "GradientDrawable": "android.graphics.drawable.GradientDrawable",
+    "DisplayMetrics": "android.util.DisplayMetrics",
+    "Log": "android.util.Log",
+    "TypedValue": "android.util.TypedValue",
+    "Gravity": "android.view.Gravity",
+    "MotionEvent": "android.view.MotionEvent",
+    "View": "android.view.View",
+    "ViewGroup": "android.view.ViewGroup",
+    "WindowManager": "android.view.WindowManager",
+    "Button": "android.widget.Button",
+    "FrameLayout": "android.widget.FrameLayout",
+    "LinearLayout": "android.widget.LinearLayout",
+    "SeekBar": "android.widget.SeekBar",
+    "TextView": "android.widget.TextView",
+    "Toast": "android.widget.Toast",
+    "Runnable": "java.lang.Runnable",
+    "StringBuilder": "java.lang.StringBuilder",
+    "Math": "java.lang.Math",
 }
 
-main() {
-  if ! command -v javac >/dev/null 2>&1; then
-    log "ERROR: javac not found in PATH"
-    exit 1
-  fi
-
-  local android_jar
-  local d8_bin
-  android_jar=$(find_android_jar)
-  d8_bin=$(find_d8)
-
-  if [ -z "$android_jar" ]; then
-    log "ERROR: android.jar not found in Android SDK paths"
-    exit 1
-  fi
-  if [ -z "$d8_bin" ]; then
-    log "ERROR: d8 binary not found in Android SDK build-tools"
-    exit 1
-  fi
-
-  chmod +x "$d8_bin" 2>/dev/null || true
-
-  # Попытка 1: запрошенный min_api
-  run_compile_attempt "$MIN_API" "$android_jar" "$d8_bin"
-  local rc=$?
-  if [ "$rc" -eq 0 ]; then
-    exit 0
-  fi
-
-  # Попытка 2: авто-починка и повтор для сбоев d8 (код 4)
-  if [ "$rc" -eq 4 ]; then
-    for fallback_api in 21 19; do
-      if [ "$fallback_api" -lt "$MIN_API" ]; then
-        log "Auto-retrying with fallback --min-api ${fallback_api}..."
-        run_compile_attempt "$fallback_api" "$android_jar" "$d8_bin"
-        rc=$?
-        if [ "$rc" -eq 0 ]; then
-          exit 0
-        fi
-      fi
-    done
-  fi
-
-  log "FAILED: could not build ${DEX_NAME} after recovery attempts (exit code ${rc})"
-  exit "$rc"
-}
-
-main "$@"
+existing_imports = set(re.findall(r"^\s*import\s+(?:static\s+)?
